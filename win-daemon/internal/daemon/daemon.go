@@ -246,7 +246,7 @@ func (d *Daemon) checkOnce() {
 		d.log.Warnf("检测到掉线，开始自动重登 (%s)", probe.Detail)
 		d.setStatus(StateReconnecting, "检测到掉线，正在重连...", false, false)
 
-		strategy, err := d.client.Login(ctx, cfg, probe.PortalHTML)
+		strategy, err := d.client.Login(ctx, cfg, probe.PortalHTML, probe.Vars)
 		if err != nil {
 			d.log.Errorf("自动重登失败: %v", err)
 			d.setStatus(StateError, fmt.Sprintf("重登失败: %v", err), true, false)

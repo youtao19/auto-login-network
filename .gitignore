@@ -23,3 +23,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# win-daemon local build output and portal inspection captures
+win-daemon/*.exe
+win-daemon/portal-inspect*.txt

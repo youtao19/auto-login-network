@@ -24,15 +24,8 @@ const (
 	idBtnDiagnose  = 108
 )
 
-var ispOptions = []struct {
-	label string
-	value string
-}{
-	{"中国移动 (@cmcc)", "@cmcc"},
-	{"中国电信 (@telecom)", "@telecom"},
-	{"中国联通 (@unicom)", "@unicom"},
-	{"校园网/无后缀 (空)", ""},
-}
+// Carrier suffixes come from the campus portal itself (see config.ISPOptions).
+var ispOptions = config.ISPOptions
 
 // SettingsDialog manages a native Win32 settings popup window.
 type SettingsDialog struct {
@@ -211,7 +204,7 @@ func (d *SettingsDialog) createControls(hwnd, hInst uintptr, s func(int32) uintp
 	d.newLabel(hwnd, hInst, "运营商 (ISP):", s(20), s(y+3), labelW, s(22))
 	d.hISPCombo = d.newComboBox(hwnd, hInst, idComboISP, ctrlX, s(y), ctrlW, s(160))
 	for _, opt := range ispOptions {
-		p, _ := syscall.UTF16PtrFromString(opt.label)
+		p, _ := syscall.UTF16PtrFromString(opt.Label)
 		_, _, _ = procSendMessageW.Call(d.hISPCombo, cbAddString, 0, uintptr(unsafe.Pointer(p)))
 	}
 
@@ -248,7 +241,7 @@ func (d *SettingsDialog) populateControls() {
 
 	selIdx := 0
 	for i, opt := range ispOptions {
-		if strings.EqualFold(opt.value, cfg.ISP) {
+		if strings.EqualFold(opt.Value, cfg.ISP) {
 			selIdx = i
 			break
 		}
@@ -273,7 +266,7 @@ func (d *SettingsDialog) handleSave(hwnd uintptr) {
 
 	idx, _, _ := procSendMessageW.Call(d.hISPCombo, cbGetCurSel, 0, 0)
 	if int(idx) >= 0 && int(idx) < len(ispOptions) {
-		next.ISP = ispOptions[int(idx)].value
+		next.ISP = ispOptions[int(idx)].Value
 	}
 
 	intvText := strings.TrimSpace(getWindowTextString(d.hIntvEdit))

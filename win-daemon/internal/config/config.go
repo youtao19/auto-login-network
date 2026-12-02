@@ -14,7 +14,62 @@ const (
 	DefaultPortalURL = "http://172.16.8.22/"
 	DefaultProbeURL  = "http://connect.rom.miui.com/generate_204"
 	DefaultInterval  = 5
+	// DefaultISP is the 校园用户 suffix advertised by the 苏州城市学院 portal.
+	DefaultISP = "@xyw"
 )
+
+// ISPOption is one carrier suffix offered by the campus portal.
+type ISPOption struct {
+	Label string
+	Value string
+}
+
+// ISPOptions mirrors the portal's carrier list (carrier='{"yys":...}').
+var ISPOptions = []ISPOption{
+	{"校园用户 (@xyw)", "@xyw"},
+	{"校园电信 (@dx)", "@dx"},
+	{"校园联通 (@lt)", "@lt"},
+	{"校园其他 (无后缀)", ""},
+}
+
+// legacyISP maps suffixes from the pre-calibration defaults onto the campus list.
+var legacyISP = map[string]string{
+	"@cmcc":    "@xyw",
+	"@telecom": "@dx",
+	"@unicom":  "@lt",
+}
+
+// NormalizeISP maps a stored ISP value onto the campus carrier list.
+// It reports whether the stored value was rewritten.
+func NormalizeISP(raw string) (string, bool) {
+	v := strings.TrimSpace(raw)
+	if mapped, ok := legacyISP[strings.ToLower(v)]; ok {
+		return mapped, true
+	}
+	for _, opt := range ISPOptions {
+		if opt.Value == v {
+			return v, false
+		}
+	}
+	if v == "" {
+		return "", false
+	}
+	// Unknown suffix: keep it verbatim so an unusual carrier can still be used.
+	return v, false
+}
+
+// ISPLabel returns the display label for an ISP suffix.
+func ISPLabel(isp string) string {
+	for _, opt := range ISPOptions {
+		if opt.Value == isp {
+			return opt.Label
+		}
+	}
+	if isp == "" {
+		return "校园其他 (无后缀)"
+	}
+	return isp
+}
 
 // Config holds user credentials and daemon behavior settings.
 type Config struct {
@@ -32,7 +87,7 @@ type Config struct {
 // Default returns a Config populated with sensible defaults.
 func Default() Config {
 	return Config{
-		ISP:              "@cmcc",
+		ISP:              DefaultISP,
 		PortalURL:        DefaultPortalURL,
 		ProbeURL:         DefaultProbeURL,
 		CheckIntervalSec: DefaultInterval,
@@ -68,7 +123,7 @@ func FilePath() (string, error) {
 // Normalize fills defaults and clamps out-of-range fields.
 func (c *Config) Normalize() {
 	c.Username = strings.TrimSpace(c.Username)
-	c.ISP = strings.TrimSpace(c.ISP)
+	c.ISP, _ = NormalizeISP(c.ISP)
 	c.PortalURL = strings.TrimSpace(c.PortalURL)
 	if c.PortalURL == "" {
 		c.PortalURL = DefaultPortalURL
@@ -148,6 +203,10 @@ func Load() (Config, string, error) {
 		migrated = true
 	}
 	cfg.PasswordPlain = ""
+	if isp, changed := NormalizeISP(cfg.ISP); changed {
+		cfg.ISP = isp
+		migrated = true
+	}
 	cfg.Normalize()
 
 	if migrated {

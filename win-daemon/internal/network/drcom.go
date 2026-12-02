@@ -50,9 +50,9 @@ func NewClient() *Client {
 }
 
 // Login attempts to authenticate to the Dr.COM portal and verifies connectivity afterwards.
-func (c *Client) Login(ctx context.Context, cfg config.Config, portalHTML string) (string, error) {
+func (c *Client) Login(ctx context.Context, cfg config.Config, portalHTML string, vars PortalVars) (string, error) {
 	form := parsePortalForm(cfg.PortalURL, portalHTML)
-	strategies := c.orderedStrategies(form)
+	strategies := c.orderedStrategies(form, vars)
 
 	var lastErr error
 	for _, st := range strategies {
@@ -60,6 +60,12 @@ func (c *Client) Login(ctx context.Context, cfg config.Config, portalHTML string
 			return "", ctx.Err()
 		}
 		if err := st.run(ctx, cfg, form); err != nil {
+			// A definitive rejection must not be retried with other formats:
+			// repeated wrong-credential attempts can lock the campus account.
+			var rejection authFailure
+			if errors.As(err, &rejection) {
+				return "", rejection
+			}
 			lastErr = fmt.Errorf("%s: %w", st.name, err)
 			continue
 		}
@@ -85,31 +91,44 @@ func (c *Client) Login(ctx context.Context, cfg config.Config, portalHTML string
 	return "", lastErr
 }
 
-func (c *Client) orderedStrategies(form parsedForm) []loginStrategy {
+// authFailure marks a definitive credential/account rejection returned by the portal.
+// The daemon reports it instead of cycling through more request shapes.
+type authFailure struct{ msg string }
+
+func (e authFailure) Error() string { return e.msg }
+
+func (c *Client) orderedStrategies(form parsedForm, vars PortalVars) []loginStrategy {
 	all := []loginStrategy{
 		{
 			id:   0,
+			name: "eportal 门户登录 (ACSetting/Login)",
+			run: func(ctx context.Context, cfg config.Config, f parsedForm) error {
+				return eportalLogin(ctx, cfg, vars)
+			},
+		},
+		{
+			id:   1,
 			name: "Form POST (账号+运营商后缀)",
 			run: func(ctx context.Context, cfg config.Config, f parsedForm) error {
 				return postFormLogin(ctx, cfg, f, cfg.Username+cfg.ISP)
 			},
 		},
 		{
-			id:   1,
+			id:   2,
 			name: "Form POST (,0,账号+运营商)",
 			run: func(ctx context.Context, cfg config.Config, f parsedForm) error {
 				return postFormLogin(ctx, cfg, f, ",0,"+cfg.Username+cfg.ISP)
 			},
 		},
 		{
-			id:   2,
+			id:   3,
 			name: "Form POST (原始账号)",
 			run: func(ctx context.Context, cfg config.Config, f parsedForm) error {
 				return postFormLogin(ctx, cfg, f, cfg.Username)
 			},
 		},
 		{
-			id:   3,
+			id:   4,
 			name: "Dr.COM /drcom/login GET",
 			run: func(ctx context.Context, cfg config.Config, f parsedForm) error {
 				return getDrcomLogin(ctx, cfg)
@@ -121,8 +140,12 @@ func (c *Client) orderedStrategies(form parsedForm) []loginStrategy {
 	pref := c.preferredStrategy
 	c.mu.Unlock()
 
-	if pref < 0 && form.MentionsDrcom {
-		pref = 3
+	if pref < 0 {
+		if form.MentionsDrcom && !form.MentionsEport {
+			pref = 4
+		} else {
+			pref = 0
+		}
 	}
 	if pref < 0 || pref >= len(all) {
 		return all
@@ -135,6 +158,143 @@ func (c *Client) orderedStrategies(form parsedForm) []loginStrategy {
 		}
 	}
 	return ordered
+}
+
+// eportalLogin performs the 哆点/Dr.COM eportal login used by 苏州城市学院.
+//
+// Calibrated against the live portal on 2026-12-02:
+//   - login endpoint: http://172.16.8.22:801/eportal/?c=ACSetting&a=Login
+//   - account field: DDDDD = 学号 + 运营商后缀 (@xyw/@dx/@lt/空)
+//   - password field: upass (明文，无 MD5 加工)
+//   - success page: 3.htm (Dr.COMWebLoginID_3.htm); failure page: 2.htm with Msg=NN
+//   - AC name/IP are back-filled by the gateway (observed: h3c3 / 10.1.1.45)
+func eportalLogin(ctx context.Context, cfg config.Config, vars PortalVars) error {
+	base, err := url.Parse(cfg.PortalURL)
+	if err != nil {
+		return err
+	}
+	host := base.Hostname()
+	if host == "" {
+		return errors.New("认证地址缺少主机名")
+	}
+	port := base.Port()
+	if port == "" {
+		port = "801"
+	}
+
+	mac := vars.ClientMAC
+	if mac == "" {
+		mac = "000000000000"
+	}
+
+	q := url.Values{}
+	q.Set("c", "ACSetting")
+	q.Set("a", "Login")
+	q.Set("protocol", "http:")
+	q.Set("hostname", host)
+	q.Set("iTermType", "1")
+	q.Set("wlanuserip", vars.ClientIP)
+	q.Set("wlanacip", vars.ACIP)
+	q.Set("wlanacname", vars.ACName)
+	q.Set("mac", mac)
+	q.Set("ip", vars.ClientIP)
+	q.Set("enAdvert", "0")
+	q.Set("queryACIP", "0")
+	q.Set("loginMethod", "1")
+	endpoint := fmt.Sprintf("http://%s:%s/eportal/?%s", host, port, q.Encode())
+
+	form := url.Values{}
+	form.Set("DDDDD", cfg.Username+cfg.ISP)
+	form.Set("upass", cfg.Password)
+	form.Set("R1", "0")
+	form.Set("R2", "0")
+	form.Set("R3", "0")
+	form.Set("R6", "0")
+	form.Set("para", "00")
+	form.Set("0MKKey", "123456")
+	form.Set("buttonClicked", "")
+	form.Set("redirect_url", "")
+	form.Set("err_flag", "")
+	form.Set("username", "")
+	form.Set("password", "")
+	form.Set("user", "")
+	form.Set("cmd", "")
+	form.Set("Login", "")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "http://"+host)
+	req.Header.Set("Referer", "http://"+host+"/")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutoLoginNetwork/1.0")
+
+	resp, err := newLoginClient(6 * time.Second).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return classifyEportalLogin(string(body))
+}
+
+var reMsgCode = regexp.MustCompile(`(?i)\bMsg\s*=\s*0*([0-9]{1,2})\s*;`)
+
+// classifyEportalLogin turns the eportal result page into success or a clear Chinese error.
+func classifyEportalLogin(body string) error {
+	lower := strings.ToLower(body)
+	if strings.Contains(lower, "dr.comwebloginid_3.htm") {
+		return nil
+	}
+	if m := reMsgCode.FindStringSubmatch(body); len(m) > 1 {
+		code := m[1]
+		return authFailure{msg: fmt.Sprintf("校园网拒绝登录：Msg=%s（%s）", code, drcomMsgText(code))}
+	}
+	if strings.Contains(lower, "dr.comwebloginid_2.htm") {
+		return authFailure{msg: "校园网拒绝登录：认证失败页未给出错误码，请核对账号、密码和运营商"}
+	}
+	if strings.Contains(lower, "msg=00") || strings.Contains(lower, "success") {
+		return nil
+	}
+	return errors.New("eportal 登录响应中没有成功标志")
+}
+
+// drcomMsgText maps the standard Dr.COM Msg codes seen on the 2.htm failure page.
+func drcomMsgText(code string) string {
+	switch strings.TrimLeft(code, "0") {
+	case "":
+		return "登录成功"
+	case "1":
+		return "账号或密码错误"
+	case "2":
+		return "账号不存在或未注册"
+	case "3":
+		return "账号已欠费"
+	case "4":
+		return "账号已停用"
+	case "5":
+		return "该账号已在线（可能在其他设备登录）"
+	case "6":
+		return "不允许的 IP 地址"
+	case "7":
+		return "不在允许的上网时间段"
+	case "8":
+		return "在线终端数已达上限"
+	case "9":
+		return "终端类型不被允许"
+	case "10":
+		return "账号被锁定"
+	case "11":
+		return "密码已过期，请修改密码"
+	case "12":
+		return "账号已过期"
+	default:
+		return "未知错误码，请查看认证页提示"
+	}
 }
 
 func postFormLogin(ctx context.Context, cfg config.Config, form parsedForm, ddddd string) error {
@@ -238,6 +398,27 @@ func getDrcomLogin(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// newLoginClient builds a direct client that follows the portal's own redirects
+// (the eportal answer redirects from :801 to the AC's :80 result page).
+func newLoginClient(timeout time.Duration) *http.Client {
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   2 * time.Second,
+		ResponseHeaderTimeout: timeout,
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 6 {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
 }
 
 func parsePortalForm(portalURL, htmlBody string) parsedForm {
@@ -351,8 +532,11 @@ func ExportDiagnostics(ctx context.Context, probeURL, portalURL, outPath string)
 			}
 			html := string(raw)
 			parsed := parsePortalForm(finalURL, html)
+			vars := parsePortalURL(finalURL).Merge(parsePortalPageVars(html))
 			sb.WriteString(fmt.Sprintf("Portal FinalURL: %s\nPortal HTTP: %d\nContent-Type: %s\n",
 				finalURL, resp.StatusCode, resp.Header.Get("Content-Type")))
+			sb.WriteString(fmt.Sprintf("Portal Vars: clientIP=%q acName=%q acIP=%q mac=%q\n",
+				vars.ClientIP, vars.ACName, vars.ACIP, vars.ClientMAC))
 			sb.WriteString(fmt.Sprintf("Parsed ActionURL: %s\nParsed 0MKKey: %s\nMentions /drcom/login: %v\nMentions eportal: %v\n",
 				parsed.ActionURL, parsed.MKKey, parsed.MentionsDrcom, parsed.MentionsEport))
 			sb.WriteString("Input Names: " + strings.Join(parsed.FieldNamesSeen, ", ") + "\n")
@@ -363,8 +547,29 @@ func ExportDiagnostics(ctx context.Context, probeURL, portalURL, outPath string)
 			sb.WriteString("\n\n--- Portal Raw HTML (max 64KB) ---\n")
 			sb.WriteString(html)
 			sb.WriteString("\n")
+
+			// Dr.COM 在线状态接口：result=1 表示该终端已在线（只读，不含凭据）。
+			sb.WriteString("\n--- /drcom/chkstatus ---\n")
+			sb.WriteString(fetchSnippet(ctx, baseOrigin(portalURL)+"/drcom/chkstatus?callback=dr1002", 8*1024))
 		}
 	}
 
 	return os.WriteFile(outPath, []byte(sb.String()), 0o600)
+}
+
+// fetchSnippet performs one read-only GET and returns a short body snippet.
+func fetchSnippet(ctx context.Context, rawURL string, limit int64) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "request error: " + err.Error() + "\n"
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutoLoginNetwork/1.0")
+	client := newDirectClient(3*time.Second, false)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "fetch error: " + err.Error() + "\n"
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
+	return fmt.Sprintf("HTTP %d\n%s\n", resp.StatusCode, string(body))
 }
