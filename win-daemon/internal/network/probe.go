@@ -1,7 +1,9 @@
 package network
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,10 +19,11 @@ const secondaryProbeURL = "http://www.msftconnecttest.com/connecttest.txt"
 // The 苏州城市学院 AC (h3c3 / 10.1.1.45) redirects unauthenticated requests to
 // http://172.16.8.22/?wlanuserip=...&wlanacname=...&wlanacip=...&mac=...
 type PortalVars struct {
-	ClientIP  string
-	ACName    string
-	ACIP      string
-	ClientMAC string
+	ClientIP   string
+	ClientIPv6 string
+	ACName     string
+	ACIP       string
+	ClientMAC  string
 }
 
 // Merge fills empty fields from other.
@@ -28,6 +31,9 @@ func (v PortalVars) Merge(other PortalVars) PortalVars {
 	out := v
 	if out.ClientIP == "" {
 		out.ClientIP = other.ClientIP
+	}
+	if out.ClientIPv6 == "" {
+		out.ClientIPv6 = other.ClientIPv6
 	}
 	if out.ACName == "" {
 		out.ACName = other.ACName
@@ -43,13 +49,14 @@ func (v PortalVars) Merge(other PortalVars) PortalVars {
 
 // Known reports whether any portal parameter was captured.
 func (v PortalVars) Known() bool {
-	return v.ClientIP != "" || v.ACName != "" || v.ACIP != "" || v.ClientMAC != ""
+	return v.ClientIP != "" || v.ClientIPv6 != "" || v.ACName != "" || v.ACIP != "" || v.ClientMAC != ""
 }
 
 var (
-	rePageV4IP = regexp.MustCompile(`(?i)\bv4ip\s*=\s*'([^']*)'`)
-	rePageSS1  = regexp.MustCompile(`(?i)\bss1\s*=\s*"([^"]*)"`)
-	rePageMAC  = regexp.MustCompile(`(?i)\bmac\s*=\s*'([^']*)'`)
+	rePageV4IP = regexp.MustCompile(`(?i)\b(?:v46ip|v4ip|ss5)\s*=\s*['"]((?:\d{1,3}\.){3}\d{1,3})['"]`)
+	rePageV6IP = regexp.MustCompile(`(?i)\bv6ip\s*=\s*['"]([^'"]*)['"]`)
+	rePageMAC  = regexp.MustCompile(`(?i)\b(ss4|olmac|mac)\s*=\s*['"]([^'"]*)['"]`)
+	reOLMAC    = regexp.MustCompile(`(?i)"olmac"\s*:\s*"([^"]*)"`)
 	reAnyMAC   = regexp.MustCompile(`^[0-9a-fA-F]{12}$`)
 )
 
@@ -140,15 +147,19 @@ func IsOnline(ctx context.Context, probeURL string) (bool, string) {
 // CheckConnectivity checks internet access and verifies whether the campus Dr.COM portal is reachable.
 func CheckConnectivity(ctx context.Context, probeURL, portalURL string) ProbeStatus {
 	if online, detail := IsOnline(ctx, probeURL); online {
+		// While online the AC reports the terminal MAC it has registered for this
+		// network (olmac). Behind a NAT that is the router's MAC, not a local NIC,
+		// so it can only be learned from the gateway. It is cached for later logins.
 		return ProbeStatus{
 			Result: ProbeOnline,
 			Detail: detail,
+			Vars:   FetchSessionInfo(ctx, portalURL),
 		}
 	}
 
 	// The AC embeds the terminal IP/AC/MAC on its captive redirect; capture it
 	// so the login request carries exactly what the gateway expects.
-	vars := capturePortalRedirect(ctx, probeURL)
+	vars := capturePortalRedirect(ctx, probeURL, portalURL)
 
 	portalClient := newDirectClient(3*time.Second, true)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, portalURL, nil)
@@ -194,7 +205,10 @@ func CheckConnectivity(ctx context.Context, probeURL, portalURL string) ProbeSta
 		}
 	}
 
-	if hasLoginForm(html) {
+	if usesCampusPortal(portalURL) {
+		vars = vars.Merge(FetchSessionInfo(ctx, portalURL))
+	}
+	if hasLoginForm(html) && (!usesCampusPortal(portalURL) || !strings.Contains(strings.ToLower(html), "<!--dr.comwebloginid_1.htm-->")) {
 		return ProbeStatus{
 			Result:     ProbeNeedsLogin,
 			PortalHTML: html,
@@ -224,7 +238,7 @@ func CheckConnectivity(ctx context.Context, probeURL, portalURL string) ProbeSta
 
 // capturePortalRedirect sends one probe request without following redirects and
 // parses the terminal parameters the AC put on its captive redirect.
-func capturePortalRedirect(ctx context.Context, probeURL string) PortalVars {
+func capturePortalRedirect(ctx context.Context, probeURL, portalURL string) PortalVars {
 	client := newDirectClient(2*time.Second, false)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
 	if err != nil {
@@ -236,13 +250,63 @@ func capturePortalRedirect(ctx context.Context, probeURL string) PortalVars {
 		return PortalVars{}
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-
-	location := resp.Header.Get("Location")
-	if location == "" && resp.Request != nil && resp.Request.URL != nil {
-		location = resp.Request.URL.String()
+	location, err := resp.Location()
+	portal, portalErr := url.Parse(portalURL)
+	if err != nil || portalErr != nil || !strings.EqualFold(location.Hostname(), portal.Hostname()) {
+		return PortalVars{}
 	}
-	return parsePortalURL(location)
+	return parsePortalURL(location.String())
+}
+
+func decodePortalJSONP(body []byte, callback string, dst any) error {
+	data := bytes.TrimSpace(body)
+	data = bytes.TrimSpace(bytes.TrimSuffix(data, []byte(";")))
+	prefix := []byte(callback + "(")
+	if !bytes.HasPrefix(data, prefix) || !bytes.HasSuffix(data, []byte(")")) {
+		return fmt.Errorf("invalid %s response", callback)
+	}
+	return json.Unmarshal(data[len(prefix):len(data)-1], dst)
+}
+
+// FetchSessionInfo queries the read-only Dr.COM status endpoint and returns the
+// terminal parameters the AC has registered for this network. When the machine
+// sits behind a NAT, olmac is the router's MAC - the only value the gateway
+// accepts for mac=, and it cannot be derived from local adapters.
+func FetchSessionInfo(ctx context.Context, portalURL string) PortalVars {
+	out := PortalVars{}
+	base, err := url.Parse(portalURL)
+	if err != nil || base.Host == "" {
+		return out
+	}
+	endpoint := &url.URL{
+		Scheme:   base.Scheme,
+		Host:     base.Host,
+		Path:     "/drcom/chkstatus",
+		RawQuery: "callback=dr1002",
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return out
+	}
+	req.Header.Set("Cache-Control", "no-cache")
+	resp, err := newDirectClient(2*time.Second, false).Do(req)
+	if err != nil {
+		return out
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return out
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+	var status struct {
+		ClientIP  string `json:"v4ip"`
+		ClientMAC string `json:"olmac"`
+	}
+	if err == nil && decodePortalJSONP(body, "dr1002", &status) == nil {
+		out.ClientIP = strings.TrimSpace(status.ClientIP)
+		out.ClientMAC = normalizeMAC(status.ClientMAC)
+	}
+	return out
 }
 
 // parsePortalURL pulls wlanuserip / wlanacname / wlanacip / mac out of a portal URL.
@@ -267,13 +331,15 @@ func parsePortalURL(raw string) PortalVars {
 		return ""
 	}
 	out.ClientIP = firstParam("wlanuserip", "wlan_user_ip", "userip", "ip")
-	out.ACName = firstParam("wlanacname", "wlan_ac_name", "acname")
-	out.ACIP = firstParam("wlanacip", "wlan_ac_ip", "acip")
-	out.ClientMAC = normalizeMAC(firstParam("mac", "wlan_user_mac", "usermac"))
+	out.ClientIPv6 = firstParam("wlanuseripv6", "wlan_user_ipv6", "ipv6")
+	out.ACName = firstParam("wlanacname", "wlan_ac_name", "acname", "sysname", "nasname", "nas-name")
+	out.ACIP = firstParam("wlanacip", "wlan_ac_ip", "acip", "switchip", "nasip", "nas-ip")
+	out.ClientMAC = normalizeMAC(firstParam("mac", "wlan_user_mac", "usermac", "wlanusermac", "umac", "client_mac", "station_mac"))
 	return out
 }
 
 // parsePortalPageVars reads the terminal values the Dr.COM page prints as JS variables.
+// ss1 is the AC's own identifier, never the terminal MAC, so it is not used here.
 func parsePortalPageVars(html string) PortalVars {
 	out := PortalVars{}
 	if html == "" {
@@ -282,11 +348,16 @@ func parsePortalPageVars(html string) PortalVars {
 	if m := rePageV4IP.FindStringSubmatch(html); len(m) > 1 {
 		out.ClientIP = strings.TrimSpace(m[1])
 	}
-	if m := rePageSS1.FindStringSubmatch(html); len(m) > 1 {
-		out.ClientMAC = normalizeMAC(m[1])
+	if m := rePageV6IP.FindStringSubmatch(html); len(m) > 1 {
+		out.ClientIPv6 = strings.TrimSpace(m[1])
 	}
-	if out.ClientMAC == "" {
-		if m := rePageMAC.FindStringSubmatch(html); len(m) > 1 {
+	for _, m := range rePageMAC.FindAllStringSubmatch(html, -1) {
+		if mac := normalizeMAC(m[2]); mac != "" && (out.ClientMAC == "" || strings.EqualFold(m[1], "ss4")) {
+			out.ClientMAC = mac
+		}
+	}
+	if m := reOLMAC.FindStringSubmatch(html); len(m) > 1 {
+		if out.ClientMAC == "" {
 			out.ClientMAC = normalizeMAC(m[1])
 		}
 	}

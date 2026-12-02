@@ -14,8 +14,7 @@ const (
 	DefaultPortalURL = "http://172.16.8.22/"
 	DefaultProbeURL  = "http://connect.rom.miui.com/generate_204"
 	DefaultInterval  = 5
-	// DefaultISP is the 校园用户 suffix advertised by the 苏州城市学院 portal.
-	DefaultISP = "@xyw"
+	DefaultISP       = "" // 校园内网
 )
 
 // ISPOption is one carrier suffix offered by the campus portal.
@@ -24,19 +23,20 @@ type ISPOption struct {
 	Value string
 }
 
-// ISPOptions mirrors the portal's carrier list (carrier='{"yys":...}').
+// ISPOptions mirrors the values actually submitted by the PC form's ISP_select.
 var ISPOptions = []ISPOption{
-	{"校园用户 (@xyw)", "@xyw"},
-	{"校园电信 (@dx)", "@dx"},
-	{"校园联通 (@lt)", "@lt"},
-	{"校园其他 (无后缀)", ""},
+	{"校园内网", ""},
+	{"中国电信", "@telecom"},
+	{"中国移动", "@cmcc"},
+	{"中国联通", "@unicom"},
 }
 
-// legacyISP maps suffixes from the pre-calibration defaults onto the campus list.
+// Earlier builds offered aliases from the gateway's carrier metadata. The
+// school's PC form submits the suffixes above instead.
 var legacyISP = map[string]string{
-	"@cmcc":    "@xyw",
-	"@telecom": "@dx",
-	"@unicom":  "@lt",
+	"@xyw": "",
+	"@dx":  "@telecom",
+	"@lt":  "@unicom",
 }
 
 // NormalizeISP maps a stored ISP value onto the campus carrier list.
@@ -65,9 +65,6 @@ func ISPLabel(isp string) string {
 			return opt.Label
 		}
 	}
-	if isp == "" {
-		return "校园其他 (无后缀)"
-	}
 	return isp
 }
 
@@ -82,6 +79,9 @@ type Config struct {
 	ProbeURL         string `json:"probe_url"`
 	CheckIntervalSec int    `json:"check_interval_sec"`
 	AutoStart        bool   `json:"auto_start"`
+	// TerminalMAC is the MAC the gateway registered for this network, learned from
+	// the AC's status endpoint. Behind a NAT it is the router's MAC, not a local NIC.
+	TerminalMAC string `json:"terminal_mac,omitempty"`
 }
 
 // Default returns a Config populated with sensible defaults.
@@ -124,6 +124,7 @@ func FilePath() (string, error) {
 func (c *Config) Normalize() {
 	c.Username = strings.TrimSpace(c.Username)
 	c.ISP, _ = NormalizeISP(c.ISP)
+	c.TerminalMAC = strings.ToLower(strings.TrimSpace(c.TerminalMAC))
 	c.PortalURL = strings.TrimSpace(c.PortalURL)
 	if c.PortalURL == "" {
 		c.PortalURL = DefaultPortalURL

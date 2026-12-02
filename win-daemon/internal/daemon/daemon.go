@@ -43,6 +43,10 @@ type Daemon struct {
 	log      *logger.Logger
 	snap     StatusSnapshot
 	onChange func(StatusSnapshot)
+	// The revision lets an explicit retry or settings save supersede an
+	// authentication attempt that was already running.
+	authRevision uint64
+	authRejected bool
 
 	wakeCh chan struct{}
 	stopCh chan struct{}
@@ -91,6 +95,8 @@ func (d *Daemon) Stop() {
 func (d *Daemon) TriggerNow() {
 	d.mu.Lock()
 	d.snap.ConsecutiveFailures = 0
+	d.authRevision++
+	d.authRejected = false
 	d.mu.Unlock()
 	d.wake()
 }
@@ -123,6 +129,8 @@ func (d *Daemon) UpdateConfig(cfg config.Config) {
 	d.mu.Lock()
 	d.cfg = cfg
 	d.snap.ConsecutiveFailures = 0
+	d.authRevision++
+	d.authRejected = false
 	if !config.IsConfigured(cfg) && !d.snap.Paused {
 		d.snap.State = StateUnconfigured
 		d.snap.Message = "请先配置校园网账号密码"
@@ -205,6 +213,8 @@ func (d *Daemon) checkOnce() {
 	cfg := d.cfg
 	paused := d.snap.Paused
 	prevState := d.snap.State
+	authRevision := d.authRevision
+	authRejected := d.authRejected
 	d.mu.Unlock()
 
 	if paused {
@@ -225,6 +235,7 @@ func (d *Daemon) checkOnce() {
 		if prevState != StateOnline {
 			d.log.Infof("网络在线 (%s)", probe.Detail)
 		}
+		d.rememberTerminalMAC(probe.Vars.ClientMAC)
 		d.setStatus(StateOnline, "网络正常", false, true)
 		return
 
@@ -243,11 +254,22 @@ func (d *Daemon) checkOnce() {
 		return
 
 	case network.ProbeNeedsLogin:
+		if authRejected {
+			d.setStatus(StateError, "校园网拒绝了登录，请核对设置后保存或手动重试", false, false)
+			return
+		}
 		d.log.Warnf("检测到掉线，开始自动重登 (%s)", probe.Detail)
 		d.setStatus(StateReconnecting, "检测到掉线，正在重连...", false, false)
 
 		strategy, err := d.client.Login(ctx, cfg, probe.PortalHTML, probe.Vars)
 		if err != nil {
+			if network.IsAuthFailure(err) {
+				d.mu.Lock()
+				if d.authRevision == authRevision {
+					d.authRejected = true
+				}
+				d.mu.Unlock()
+			}
 			d.log.Errorf("自动重登失败: %v", err)
 			d.setStatus(StateError, fmt.Sprintf("重登失败: %v", err), true, false)
 			return
@@ -256,6 +278,28 @@ func (d *Daemon) checkOnce() {
 		d.log.Infof("自动重登成功，使用方式: %s", strategy)
 		d.setOnlineAfterReconnect()
 	}
+}
+
+// rememberTerminalMAC caches the MAC the gateway registered for this network so a
+// later login can send it. Behind a NAT it is the router's MAC, not a local NIC.
+func (d *Daemon) rememberTerminalMAC(mac string) {
+	if mac == "" {
+		return
+	}
+	d.mu.Lock()
+	if d.cfg.TerminalMAC == mac {
+		d.mu.Unlock()
+		return
+	}
+	d.cfg.TerminalMAC = mac
+	cfg := d.cfg
+	d.mu.Unlock()
+
+	if err := config.Save(cfg); err != nil {
+		d.log.Warnf("保存网关终端 MAC 失败: %v", err)
+		return
+	}
+	d.log.Infof("已记录网关终端 MAC: %s", mac)
 }
 
 func (d *Daemon) setStatus(state State, message string, incFailure, resetFailure bool) {

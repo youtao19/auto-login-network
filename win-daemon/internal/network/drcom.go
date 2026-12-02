@@ -2,9 +2,11 @@ package network
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -51,6 +53,16 @@ func NewClient() *Client {
 
 // Login attempts to authenticate to the Dr.COM portal and verifies connectivity afterwards.
 func (c *Client) Login(ctx context.Context, cfg config.Config, portalHTML string, vars PortalVars) (string, error) {
+	if usesCampusPortal(cfg.PortalURL) {
+		if err := campusPortalLogin(ctx, cfg, vars); err != nil {
+			return "", err
+		}
+		if err := verifyLogin(ctx, cfg.ProbeURL); err != nil {
+			return "", err
+		}
+		return "校园网门户登录 (Portal/login)", nil
+	}
+
 	form := parsePortalForm(cfg.PortalURL, portalHTML)
 	strategies := c.orderedStrategies(form, vars)
 
@@ -70,13 +82,7 @@ func (c *Client) Login(ctx context.Context, cfg config.Config, portalHTML string
 			continue
 		}
 
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(600 * time.Millisecond):
-		}
-
-		if online, _ := IsOnline(ctx, cfg.ProbeURL); online {
+		if err := verifyLogin(ctx, cfg.ProbeURL); err == nil {
 			c.mu.Lock()
 			c.preferredStrategy = st.id
 			c.mu.Unlock()
@@ -91,11 +97,132 @@ func (c *Client) Login(ctx context.Context, cfg config.Config, portalHTML string
 	return "", lastErr
 }
 
+func verifyLogin(ctx context.Context, probeURL string) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(600 * time.Millisecond):
+	}
+	if online, detail := IsOnline(ctx, probeURL); !online {
+		return fmt.Errorf("登录请求已完成，外网探活仍未通过 (%s)", detail)
+	}
+	return nil
+}
+
+func usesCampusPortal(portalURL string) bool {
+	portal, err := url.Parse(portalURL)
+	return err == nil && portal.Hostname() == "172.16.8.22"
+}
+
+// campusPortalLogin uses the Portal protocol selected by the school's current
+// WZXY browser configuration. ACSetting/Login is a separate legacy endpoint.
+func campusPortalLogin(ctx context.Context, cfg config.Config, vars PortalVars) error {
+	if ip := net.ParseIP(vars.ClientIP); ip == nil || ip.To4() == nil || ip.IsUnspecified() {
+		return errors.New("校园网门户未提供有效的终端 IPv4 地址")
+	}
+	portal, err := url.Parse(cfg.PortalURL)
+	if err != nil {
+		return err
+	}
+	port := portal.Port()
+	if port == "" {
+		port = "801"
+	}
+
+	mac := normalizeMAC(vars.ClientMAC)
+	if mac == "" {
+		mac = normalizeMAC(cfg.TerminalMAC)
+	}
+	if mac == "" {
+		mac = "000000000000"
+	}
+
+	account := cfg.Username
+	if !strings.Contains(account, "@") {
+		account += cfg.ISP
+	}
+	account = ",0," + strings.TrimPrefix(account, ",0,")
+
+	const callback = "dr1003"
+	q := url.Values{
+		"c":              {"Portal"},
+		"a":              {"login"},
+		"callback":       {callback},
+		"login_method":   {"1"},
+		"user_account":   {account},
+		"user_password":  {cfg.Password},
+		"wlan_user_ip":   {vars.ClientIP},
+		"wlan_user_ipv6": {vars.ClientIPv6},
+		"wlan_user_mac":  {mac},
+		"wlan_ac_ip":     {vars.ACIP},
+		"wlan_ac_name":   {vars.ACName},
+		"jsVersion":      {"3.3.3"},
+	}
+	endpoint := url.URL{
+		Scheme:   portal.Scheme,
+		Host:     net.JoinHostPort(portal.Hostname(), port),
+		Path:     "/eportal/",
+		RawQuery: q.Encode(),
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return errors.New("无法构建校园网登录请求")
+	}
+	req.Header.Set("Referer", baseOrigin(cfg.PortalURL)+"/")
+	req.Header.Set("Cache-Control", "no-cache")
+
+	// The portal requires JSONP. Never follow redirects or return URL errors,
+	// because the query contains credentials.
+	resp, err := newDirectClient(6*time.Second, false).Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("无法访问校园网登录接口")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("校园网登录接口返回 HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+	if err != nil {
+		return errors.New("无法读取校园网登录响应")
+	}
+	var result struct {
+		Result  json.RawMessage `json:"result"`
+		RetCode json.RawMessage `json:"ret_code"`
+	}
+	if err := decodePortalJSONP(body, callback, &result); err != nil || len(result.Result) == 0 {
+		return errors.New("校园网登录响应格式无效")
+	}
+	switch strings.Trim(string(result.Result), `"`) {
+	case "1", "ok":
+		return nil
+	}
+	switch strings.Trim(string(result.RetCode), `"`) {
+	case "1":
+		return authFailure{msg: "校园网拒绝登录：请核对账号、密码和运营商"}
+	case "2":
+		// This terminal IP is already online. The caller verifies internet access.
+		return nil
+	case "3":
+		return errors.New("校园网认证系统繁忙")
+	default:
+		return errors.New("校园网认证未通过")
+	}
+}
+
 // authFailure marks a definitive credential/account rejection returned by the portal.
 // The daemon reports it instead of cycling through more request shapes.
 type authFailure struct{ msg string }
 
 func (e authFailure) Error() string { return e.msg }
+
+// IsAuthFailure reports whether the portal declined the account credentials.
+func IsAuthFailure(err error) bool {
+	var failure authFailure
+	return errors.As(err, &failure)
+}
 
 func (c *Client) orderedStrategies(form parsedForm, vars PortalVars) []loginStrategy {
 	all := []loginStrategy{
@@ -184,6 +311,9 @@ func eportalLogin(ctx context.Context, cfg config.Config, vars PortalVars) error
 
 	mac := vars.ClientMAC
 	if mac == "" {
+		mac = cfg.TerminalMAC
+	}
+	if mac == "" {
 		mac = "000000000000"
 	}
 
@@ -252,6 +382,11 @@ func classifyEportalLogin(body string) error {
 	}
 	if m := reMsgCode.FindStringSubmatch(body); len(m) > 1 {
 		code := m[1]
+		// The gateway also answers "already logged in" with Msg=0 on the info page,
+		// so a zero code is a success signal rather than a rejection.
+		if strings.TrimLeft(code, "0") == "" {
+			return nil
+		}
 		return authFailure{msg: fmt.Sprintf("校园网拒绝登录：Msg=%s（%s）", code, drcomMsgText(code))}
 	}
 	if strings.Contains(lower, "dr.comwebloginid_2.htm") {

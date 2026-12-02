@@ -1,6 +1,32 @@
-# 苏州城市学院校园网认证协议（已实机核验）
+# 苏州城市学院校园网认证协议
 
-采集时间：2026-12-02 19:43（东八区），采集位置：校内网络，采集方式：只读探测（未提交任何凭据）。
+## 当前浏览器登录请求
+
+门户通过 `a41.js` 加载 `WZXY/config.js` 和 `a42.js`。当前启用的页面配置使用 `loginMethod=1`，由 `a42.js` 发起以下 JSONP 请求。
+
+```text
+GET http://172.16.8.22:801/eportal/?c=Portal&a=login
+callback=dr1003
+login_method=1
+user_account=,0,<学号><运营商后缀>
+user_password=<校园网密码>
+wlan_user_ip=<终端 IPv4>
+wlan_user_ipv6=<终端 IPv6，可空>
+wlan_user_mac=<终端 MAC>
+wlan_ac_ip=<AC IP，可空>
+wlan_ac_name=<AC 名称，可空>
+jsVersion=3.3.3
+```
+
+网页配置为电脑端账号添加 `,0,` 前缀。返回的 `result` 为 `1` 或 `ok` 时，程序继续检查外网。`ret_code=2` 表示该终端已经在线，同样需要外网探活。`ret_code=1` 表示登录被拒绝。程序保留网关登记的终端 MAC，并优先使用本次门户跳转或页面提供的终端参数。
+
+运营商后缀取自当前 PC 登录表单的 `ISP_select`。表单将中国电信提交为 `@telecom`，中国移动提交为 `@cmcc`，中国联通提交为 `@unicom`，校园内网提交空后缀。
+
+2026 年 12 月 2 日在 Windows 上验证了中国电信线路。注销约 6 秒后网关恢复在线，守护程序记录自动重连成功，外网探活返回 HTTP 204。
+
+## 旧版 ACSetting 接口记录
+
+以下旧接口记录来自 2026 年 12 月 2 日 19:43（东八区）的校内探测，保留作兼容参考。苏州城市学院当前走上文的 `Portal/login`。
 
 ## 1. 网关与探活
 
@@ -75,7 +101,7 @@ Login=
 http://172.16.8.22/?wlanuserip=10.200.9.27&wlanacname=h3c3&wlanacip=10.1.1.45&mac=...
 ```
 
-程序在探活失败时会先发一次不跟随跳转的探活请求，从 `Location` 里取这些参数；再从门户页面内的 `v4ip` / `ss1` 兜底。已登录状态下也可从 `chkstatus` 的 `v4ip`、`ss1`、`olmac` 读到。
+程序在探活失败时会从 `Location` 和门户页面读取终端参数。页面的 `ss4` 和 `chkstatus` 的 `olmac` 可提供终端 MAC。`ss1` 是 AC 标识。
 
 ## 5. 失败码（`Msg=NN`）
 
@@ -104,8 +130,3 @@ http://172.16.8.22/?wlanuserip=10.200.9.27&wlanacname=h3c3&wlanacip=10.1.1.45&ma
 - 对 `:801/eportal/?c=ACSetting&a=Login` 发一次**不带账号**的请求（`wlanuserip` 已填），网关回 `302` 到
   `http://172.16.8.22:80/2.htm?wlanuserip=10.200.9.27&wlanacname=h3c3&wlanacip=10.1.1.45&...&RetCode=512&ErrorMsg=NTE12`，
   失败页内 `Msg=01` —— 证明该接口与参数名就是本校园网的真实登录入口。
-
-## 7. 尚未完成
-
-- 带真实账号密码的**断网自动重连实测**（需要用户本人在设置弹窗填入学号密码，并同意短暂断网）。
-- 实测通过后，把 `README.md` 里的"待核验"表述改成"已验证"。

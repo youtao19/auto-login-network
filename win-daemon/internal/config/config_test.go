@@ -2,20 +2,21 @@ package config
 
 import "testing"
 
-func TestDefaultISPIsCampusUser(t *testing.T) {
-	if got := Default().ISP; got != "@xyw" {
-		t.Fatalf("Default().ISP = %q, want @xyw", got)
+func TestDefaultISPIsCampusIntranet(t *testing.T) {
+	if got := Default().ISP; got != "" {
+		t.Fatalf("Default().ISP = %q, want empty suffix", got)
 	}
 }
 
 func TestNormalizeISPMapsLegacySuffixes(t *testing.T) {
 	cases := map[string]string{
-		"@cmcc":    "@xyw",
-		"@telecom": "@dx",
-		"@unicom":  "@lt",
+		"@cmcc":    "@cmcc",
+		"@telecom": "@telecom",
+		"@unicom":  "@unicom",
 		"":         "",
-		"@xyw":     "@xyw",
-		"@dx":      "@dx",
+		"@xyw":     "",
+		"@dx":      "@telecom",
+		"@lt":      "@unicom",
 	}
 	for in, want := range cases {
 		got, _ := NormalizeISP(in)
@@ -26,10 +27,10 @@ func TestNormalizeISPMapsLegacySuffixes(t *testing.T) {
 }
 
 func TestNormalizeISPMarksLegacyValueAsChanged(t *testing.T) {
-	if _, changed := NormalizeISP("@cmcc"); !changed {
+	if _, changed := NormalizeISP("@dx"); !changed {
 		t.Fatal("legacy suffix must report changed so it is persisted")
 	}
-	if _, changed := NormalizeISP("@xyw"); changed {
+	if _, changed := NormalizeISP("@telecom"); changed {
 		t.Fatal("current suffix must not report changed")
 	}
 }
@@ -41,10 +42,10 @@ func TestNormalizeKeepsUnknownSuffix(t *testing.T) {
 }
 
 func TestISPLabel(t *testing.T) {
-	if got := ISPLabel("@lt"); got != "校园联通 (@lt)" {
-		t.Fatalf("ISPLabel(@lt) = %q", got)
+	if got := ISPLabel("@unicom"); got != "中国联通" {
+		t.Fatalf("ISPLabel(@unicom) = %q", got)
 	}
-	if got := ISPLabel(""); got != "校园其他 (无后缀)" {
+	if got := ISPLabel(""); got != "校园内网" {
 		t.Fatalf("ISPLabel(empty) = %q", got)
 	}
 }
